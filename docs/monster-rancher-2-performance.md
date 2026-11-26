@@ -676,3 +676,21 @@ minimum 10.2996, guest vblanks 28.9095/s, skips 6.2767%, no interval at 19.
 It does not demonstrate a full-game gain. Run 38 combines the validated
 visibility and UV changes with core-only LTO (renderer excluded), still O2,
 200 MHz, OpenBIOS, AICA, light-sixteen and timer folding disabled.
+
+Run 38's original capture (`frames-38.csv`, 913 intervals) received no
+controller input and only records the title/demo attract loop; it is not a
+ranch measurement. Run 38b reran the identical image on November 25 (ELF and
+CDI hashes match `manifest-38.json`) with the ranch VMU restored and loaded
+the save through the title menu. The harness's input script needed a
+Windows PowerShell 5.1 fix (`File.Replace` instead of the .NET Core-only
+`File.Move` overwrite overload) before commands could be published.
+
+Run 38b (400-586) averages **13.8194 presentations/s** over 98.123 emulated
+seconds, minimum 12.4164, guest vblanks 29.4732/s, 6.2151% skip decisions and
+no interval at 19. The ranch menu, date, money and monster were visually
+checked before and after. This sits between run 37 (13.5462) and run 35
+(14.0715), inside the spread that differing camera phases already produce, so
+core-only LTO plus the visibility and UV fast paths do **not** establish a
+full-game gain. The host was under load from unrelated programs; the figures
+are emulated-time rates. The 19 FPS target remains unmet. Summary:
+`flycast-mr2-pvr-fixed/summary-38b.json`.
