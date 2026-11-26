@@ -465,6 +465,111 @@ int main(void) {
 }
 ''')
 
+    def test_pvr_clut_invalidation_is_block_granular_and_never_stale(self):
+        self.compile_and_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define BIT(n) (1u << (n))
+#define likely(x) (x)
+#define unlikely(x) (x)
+struct texture_clut { uint16_t clut; uint16_t inval_counter; };
+static struct {
+    uint16_t inval_counter;
+    struct { struct { uint16_t inval_counter; } base; } textures4[32];
+} pvr;
+static uint16_t clut_block_inval[32][64];
+''' + functions("src/pvr.c", ["get_block_mask", "vram_update_block_mask",
+                               "counter_is_older", "clut_get_texture_page",
+                               "clut_get_block", "clut_is_outdated",
+                               "invalidate_clut_blocks"]) + r'''
+static unsigned rng = 2463534242u;
+static unsigned random32(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+
+/* Same page walk as pvr_update_caches(). */
+static void vram_write(unsigned x, unsigned y, unsigned w, unsigned h)
+{
+    unsigned x2 = x + w, y2 = y + h;
+
+    pvr.inval_counter++;
+    for (unsigned dy = y & -256; dy < y2; dy += 256)
+        for (unsigned dx = x & -64; dx < x2; dx += 64) {
+            unsigned xmin = dx > x ? dx : x, ymin = dy > y ? dy : y;
+            unsigned xmax = dx + 64 < x2 ? dx + 64 : x2;
+            unsigned ymax = dy + 256 < y2 ? dy + 256 : y2;
+            unsigned page = ((dy & 511) >> 4) + ((dx & 1023) >> 6);
+
+            invalidate_clut_blocks(page, vram_update_block_mask(xmin, xmax, ymin, ymax));
+            pvr.textures4[page].base.inval_counter = pvr.inval_counter;
+        }
+}
+
+static bool blocks_overlap(uint16_t clut, unsigned cells,
+                           unsigned x, unsigned y, unsigned w, unsigned h)
+{
+    unsigned cx = (clut & 0x3f) * 16, cy = (clut >> 6) & 0x1ff;
+
+    return (x & -16u) < cx + cells * 16 && ((x + w + 15) & -16u) > cx
+        && (y & -16u) <= cy && ((y + h + 15) & -16u) > cy;
+}
+
+int main(void)
+{
+    /* A palette row under the framebuffers survives draw-area invalidation. */
+    struct texture_clut below = { .clut = (480 << 6) | 2 };
+    below.inval_counter = pvr.inval_counter;
+    for (unsigned frame = 0; frame < 200; frame++) {
+        vram_write(0, frame & 1 ? 240 : 0, 320, 240);
+        assert(!clut_is_outdated(&below, true));
+    }
+    vram_write(40, 480, 1, 1);
+    assert(clut_is_outdated(&below, true));
+
+    /* The first pass stays below one wrap of the 16-bit stamps and must be
+     * exact. Later passes wrap them repeatedly: a block that was never
+     * written may then look newer than the palette, which only costs a
+     * reload, but a written palette must still never be reported clean. */
+    for (unsigned pass = 0; pass < 8; pass++)
+    for (unsigned bpp4 = 0; bpp4 < 2; bpp4++) {
+        unsigned cells = bpp4 ? 1 : 16;
+
+        for (unsigned round = 0; round < 45; round++) {
+            /* Keep 256-entry palettes inside one VRAM row. */
+            unsigned cx = random32() % (bpp4 ? 64 : 49), cy = random32() % 512;
+            struct texture_clut clut = { .clut = (uint16_t)((cy << 6) | cx) };
+            bool dirty = false;
+
+            clut.inval_counter = pvr.inval_counter;
+            for (unsigned step = 0; step < 600; step++) {
+                unsigned x = random32() % 1024, y = random32() % 512;
+                unsigned w = 1 + random32() % (random32() & 7 ? 48 : 1024 - x);
+                unsigned h = 1 + random32() % (random32() & 7 ? 24 : 512 - y);
+                bool outdated;
+
+                if (x + w > 1024) w = 1024 - x;
+                if (y + h > 512) h = 512 - y;
+                vram_write(x, y, w, h);
+                dirty |= blocks_overlap(clut.clut, cells, x, y, w, h);
+
+                /* Palettes are not looked up after every write. */
+                if (random32() & 3)
+                    continue;
+                outdated = clut_is_outdated(&clut, bpp4);
+                assert(!dirty || outdated);
+                if (!pass)
+                    assert(outdated == dirty);
+                if (outdated) {
+                    clut.inval_counter = pvr.inval_counter;
+                    dirty = false;
+                }
+            }
+        }
+    }
+    return 0;
+}
+''')
+
     def test_pvr_hybrid_overflow_closes_pt_before_tr(self):
         self.compile_and_run(r'''
 #include <assert.h>

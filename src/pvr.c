@@ -320,6 +320,13 @@ struct pvr_renderer {
 	pvr_ptr_t fake_tex;
 };
 
+/* Invalidation stamp of each 16x16 half-word VRAM block, in the same
+ * four-column by sixteen-row layout as texture_page.block_mask. A page's
+ * own inval_counter covers the whole 64x256 page, which is too coarse for
+ * palettes: games commonly keep their CLUT rows directly below the
+ * framebuffers, and the draw area is invalidated at every frame end. */
+static uint16_t clut_block_inval[32][64];
+
 static void process_poly(struct poly *poly, bool scissor);
 static void process_poly_inner(struct poly *poly, bool scissor, int texwin_budget);
 static void poly_enqueue(pvr_list_t list, const struct poly *poly);
@@ -493,6 +500,7 @@ void pvr_renderer_init(void)
 		pvr_set_bg_color(1.0f, 0.0f, 1.0f);
 
 	memset(&pvr, 0, sizeof(pvr));
+	memset(clut_block_inval, 0, sizeof(clut_block_inval));
 	pvr_refresh_options();
 #if WITH_PERF_LOG
 	memset(&perf, 0, sizeof(perf));
@@ -707,34 +715,44 @@ static inline unsigned int clut_get_texture_page(uint16_t clut)
 	return ((clut & 0x4000) >> 10) | ((clut & 0x3f) >> 2);
 }
 
-static inline bool clut_is_outdated(const struct texture_clut *clut, bool bpp4)
+static inline unsigned int clut_get_block(uint16_t clut)
 {
-	const struct texture_page *page;
-	unsigned int page_offset, end;
-	uint16_t clut_tmp;
+	return ((clut >> 8) & 0x3c) | (clut & 0x3);
+}
 
-	page_offset = clut_get_texture_page(clut->clut);
-	page = &pvr.textures4[page_offset].base;
+/* Returns true when one of the CLUT's 16 half-word cells was written after
+ * the palette was loaded. A CLUT that merely shares a page with such a
+ * write is restamped, so its age keeps tracking the page's as before and
+ * the 16-bit counters stay comparable. */
+static inline bool clut_is_outdated(struct texture_clut *clut, bool bpp4)
+{
+	unsigned int i = 0, page_offset, nb = likely(bpp4) ? 1 : 16;
+	uint16_t stamp = clut->inval_counter;
+	bool page_written = false;
+	uint16_t cell;
 
-	if (unlikely(counter_is_older(clut->inval_counter, page->inval_counter)))
-		return true;
+	/* 256 entries span sixteen consecutive cells, as load_palette() reads. */
+	while (i < nb) {
+		cell = clut->clut + i;
+		page_offset = clut_get_texture_page(cell);
 
-	if (unlikely(!bpp4)) {
-		clut_tmp = clut->clut;
-		end = clut_get_texture_page(clut_tmp + 15);
+		if (likely(!counter_is_older(stamp,
+					     pvr.textures4[page_offset].base.inval_counter))) {
+			/* Four cells per page: skip the rest of a clean page. */
+			i += 4 - (cell & 3);
+			continue;
+		}
 
-		do {
-			/* 64 half-words in a page, 16 half-words CLUT granularity */
-			clut_tmp += 64 / 16;
+		if (counter_is_older(stamp,
+				     clut_block_inval[page_offset][clut_get_block(cell)]))
+			return true;
 
-			page_offset = clut_get_texture_page(clut_tmp);
-			page = &pvr.textures4[page_offset].base;
-
-			if (unlikely(counter_is_older(clut->inval_counter,
-						      page->inval_counter)))
-				return true;
-		} while (page_offset != end);
+		page_written = true;
+		i++;
 	}
+
+	if (page_written)
+		clut->inval_counter = pvr.inval_counter;
 
 	return false;
 }
@@ -1089,8 +1107,33 @@ static void invalidate_texture(struct texture_page *page, uint64_t block_mask)
 	page->inval_counter = pvr.inval_counter;
 }
 
+static void invalidate_clut_blocks(unsigned int page_offset, uint64_t block_mask)
+{
+	uint16_t *stamps = clut_block_inval[page_offset];
+	uint16_t stamp = pvr.inval_counter;
+	unsigned int half, idx;
+
+	for (half = 0; half < 2; half++) {
+		uint32_t pending = half ? (uint32_t)(block_mask >> 32)
+			: (uint32_t)block_mask;
+
+		if (pending == UINT32_MAX) {
+			for (idx = 0; idx < 32; idx++)
+				stamps[idx] = stamp;
+		} else {
+			while (pending) {
+				stamps[__builtin_ctz(pending)] = stamp;
+				pending &= pending - 1;
+			}
+		}
+
+		stamps += 32;
+	}
+}
+
 static void invalidate_textures(unsigned int page_offset, uint64_t block_mask)
 {
+	invalidate_clut_blocks(page_offset, block_mask);
 	invalidate_texture(&pvr.textures16[page_offset].base, block_mask);
 	invalidate_texture(&pvr.textures16_mask[page_offset].base, block_mask);
 	invalidate_texture(&pvr.textures8[page_offset].base, block_mask);
@@ -3648,6 +3691,8 @@ static void process_gpu_commands(void)
 	uint32_t cmd, len;
 	uint16_t draw_x, draw_y;
 	bool draw_updated;
+	/* Only GP0(E3)/GP0(E4) below can change this while the queue drains. */
+	bool hw_only = sw_hardware_only();
 
 	for (cmd_offt = 0; cmd_offt < pvr.cmdbuf_offt; cmd_offt += 1 + len) {
 		pbuffer = (const union PacketBuffer *)&cmdbuf[cmd_offt];
@@ -3683,12 +3728,14 @@ static void process_gpu_commands(void)
 		    && (sw.x1 >= sw.x2 || sw.y1 >= sw.y2))
 			continue;
 
-		if (((cmd >> 5) == 0x1 || (cmd >> 5) == 0x3)
-		    && unlikely(sw_draw(pbuffer, cmd)))
-			continue;
-		if ((cmd >> 5) == 0x2
-		    && unlikely(sw_draw_lines(pbuffer, cmd, len_polyline)))
-			continue;
+		if (unlikely(!hw_only)) {
+			if (((cmd >> 5) == 0x1 || (cmd >> 5) == 0x3)
+			    && sw_draw(pbuffer, cmd))
+				continue;
+			if ((cmd >> 5) == 0x2
+			    && sw_draw_lines(pbuffer, cmd, len_polyline))
+				continue;
+		}
 
 		switch (cmd >> 5) {
 		case 0x0:
@@ -3721,6 +3768,7 @@ static void process_gpu_commands(void)
 				draw_y = (pbuffer->U4[0] >> 10) & 0x1ff;
 				sw.x1 = draw_x;
 				sw.y1 = draw_y;
+				hw_only = sw_hardware_only();
 				draw_updated = draw_x - pvr.start_x != pvr.draw_x1
 					|| draw_y - pvr.start_y != pvr.draw_y1;
 
@@ -3741,6 +3789,7 @@ static void process_gpu_commands(void)
 				draw_y = ((pbuffer->U4[0] >> 10) & 0x1ff) + 1;
 				sw.x2 = draw_x;
 				sw.y2 = draw_y;
+				hw_only = sw_hardware_only();
 				draw_updated = draw_x - pvr.start_x != pvr.draw_x2
 					|| draw_y - pvr.start_y != pvr.draw_y2;
 

@@ -755,6 +755,12 @@ menu, date, money and monster were visually intact before and after both
 windows. The 19 FPS target is closer but still unmet: 7 of 180 intervals
 reached it.
 
+**Correction (runs 43, 44 and 46): the run 40 gain did not reproduce.** The
+same run 40 image booted twice more measured 14.48 and 14.93 presentations/s,
+and the run 39 image booted again measured 16.04. See the next section; the
+option cache is kept because it removes sampled work, not because a frame-rate
+gain is established.
+
 Host regressions: 40 of 46 pass on this Windows host with leak detection
 disabled (unsupported here). The six others fail for host reasons unrelated
 to the renderer (`alarm` is unavailable; five benchmark-module imports). The
@@ -765,3 +771,60 @@ code (25%), GTE (17%, `gteRTPT` alone 9.5%), sound (14-15%; the interpolating
 `do_samples` path is 7%), PVR primitive setup (14-15%), GPU command decode
 (9%, `process_gpu_commands` 5%), and memory/register helpers (8.5%). The
 once-per-second serial perf log costs about 1.1%.
+
+### Boot-to-boot variance and palette invalidation (runs 41-46)
+
+Runs 42-46 use one scripted route (Start at sequence 136, Start held at the
+title, Cross five times, ranch reached by sequence 300) and one window,
+sequences 322-680 (about 186 emulated seconds, 180 intervals). Run 41 was
+driven by hand. All are 200 MHz Flycast with the sampler on.
+
+| Run | Image | Presentations/s | Minimum | Intervals at 19+ |
+| --- | --- | --- | --- | --- |
+| 44 | run 39 baseline (no option cache) | 16.0407 | 11.3960 | 1 |
+| 43 | run 40 (option cache) | 14.4837 | 11.5607 | 0 |
+| 46 | run 40 (option cache) | 14.9276 | 10.5364 | 0 |
+| 41 | palette change, first version | 15.0518 | 9.9099 | 0 |
+| 42 | palette change, final | 15.2215 | 12.2642 | 2 |
+| 45 | palette change, final | 17.3759 | 12.4402 | 18 |
+
+Identical images differ by up to 2 presentations/s between boots (run 40's
+image: 14.5, 14.9 and the original 16.7-17.1; the final palette image: 15.2
+and 17.4), and 20-second slices inside one boot range from about 12.4 to
+18.9. The scripted runs start alike and then diverge, so the scene itself
+(monster and camera behaviour) is not repeatable. **Ranch presentations/s
+from single boots cannot rank these builds.** None of the three changes has
+an established frame-rate effect, and the ordering above is not evidence for
+or against any of them. Run 45 is the best ranch sample so far but is one
+boot.
+
+Sampled shares are steadier and do separate the builds:
+
+| Group | Run 44 baseline | Runs 43/46 option cache | Runs 42/45 palette, final |
+| --- | --- | --- | --- |
+| PVR primitive setup and submit | 16.46% | 15.36% / 15.61% | 15.45% / 13.90% |
+| PVR texture cache and palettes | 3.36% | 3.46% / 3.53% | 1.93% / 1.65% |
+| GPU command decode | 8.70% | 10.04% / 10.31% | 10.34% / 9.14% |
+
+The palette change: `load_palette` held 2.3% of run 40's samples because a
+CLUT was considered stale whenever anything in its 64x256 page had been
+written, and the draw area is invalidated at every frame end and on every
+`GP0(02)` fill. Monster Rancher 2's palettes share pages with its
+framebuffers, so they were rewritten every frame. `clut_block_inval` now
+stamps each 16x16 block (the existing block-mask layout) and
+`clut_is_outdated()` consults it only when the page stamp is newer, then
+restamps a palette that merely shares the page. `load_palette` fell to 0.1%.
+The first version (run 41) checked all sixteen cells of a 256-entry palette on
+every lookup and moved the cost into `find_texture_codebook` (1.2% to 3.2%);
+the final version skips clean pages (1.6-1.9%). Run 42 and 45 also evaluate
+`sw_hardware_only()` once per queue drain and after `GP0(E3)`/`GP0(E4)`
+instead of per primitive (0.64% to 0.13%). Ranch, menu and monster colours
+were visually intact in all captures; a host test compares the new check with
+a block-exact model, including 16-bit stamp wrap.
+
+A share is a fraction of emulation time, not a frame rate: about 1.7 points
+less texture-cache work should be worth roughly that much speed, which is far
+below what this scene can resolve. Establishing small gains needs either a
+repeatable scene (a save state or a static screen) or a work-normalised
+metric such as samples per guest GPU frame. Host regressions: 41 of 47 on
+this Windows host, the same six host-only failures as before.
