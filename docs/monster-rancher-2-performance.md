@@ -828,3 +828,37 @@ below what this scene can resolve. Establishing small gains needs either a
 repeatable scene (a save state or a static screen) or a work-normalised
 metric such as samples per guest GPU frame. Host regressions: 41 of 47 on
 this Windows host, the same six host-only failures as before.
+
+### Fixed-work ranch benchmark (runs 47-49)
+
+`WITH_GUEST_BENCH` (`src/guest_bench.c`) keys everything on the guest vblank
+counter: it records port 1's PSX button word whenever it changes, replays a
+`WITH_INPUT_SCRIPT`, and every 300 guest frames stores the Dreamcast
+millisecond clock, the presentation count and a checksum of PSX main RAM.
+`scripts/flycast-guest-bench-log.lua` logs the checkpoints and the recorded
+script; `scripts/summarize-guest-bench.py` compares logs over a span of
+checkpoints and refuses to call runs comparable once their checksums differ.
+
+Run 47 recorded the usual route (Lua-driven) on the palette-fix code. The
+script, also valid for other builds as long as the checksums keep matching:
+
+`4465:0x8,4467:0x0,5308:0x8,5310:0x0,6444:0x4000,6456:0x0,7342:0x4000,7365:0x0,8116:0x4000,8122:0x0,8893:0x4000,8915:0x0,9772:0x4000,9808:0x0`
+
+The ranch is on screen from about guest frame 10800 (checkpoint 35). Runs 48
+and 49 are two boots of one replay image (ELF `6e86a66d`), no emulator input:
+
+| Run | Checkpoints 36-60 (7200 guest frames) | Presentations/s | Checksums |
+| --- | --- | --- | --- |
+| 48 | 218.014 s | 15.4807 | reference |
+| 49 | 218.014 s | 15.4807 | all 61 equal |
+
+Run 47 (a different binary, driven from Flycast) also matched every checksum
+through checkpoint 45 and took 82.046 s against 82.065 s for checkpoints
+36-45. Flycast is therefore deterministic for this workload and the earlier
+boot-to-boot spread came from input landing on different guest frames.
+Presentations are a fixed 141 per 300 guest frames here, so elapsed seconds
+over a fixed span is the metric; differences of a fraction of a percent are
+now measurable. The baseline, option-cache and palette variants have not yet
+been compared on this benchmark (the builds were started and stopped). A
+checksum mismatch between variants would mean a change altered guest-visible
+behaviour, which is itself worth knowing. Flycast only; no hardware timing.
