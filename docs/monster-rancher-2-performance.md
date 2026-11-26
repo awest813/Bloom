@@ -694,3 +694,74 @@ core-only LTO plus the visibility and UV fast paths do **not** establish a
 full-game gain. The host was under load from unrelated programs; the figures
 are emulated-time rates. The 19 FPS target remains unmet. Summary:
 `flycast-mr2-pvr-fixed/summary-38b.json`.
+
+### PC-sampling profile (runs 39 and 40)
+
+`WITH_PC_SAMPLER` adds a 997 Hz TMU1 interrupt that histograms the
+interrupted program counter (`src/pc_sampler.c`). It does no per-call work,
+unlike `WITH_CORE_PROFILE`, whose wrappers cost roughly a quarter of the
+frame rate in run 36 and inflate high-call-count buckets.
+`scripts/flycast-pc-sample-log.lua` snapshots the histogram every ten
+emulated seconds and `scripts/summarize-pc-samples.py` subtracts two
+snapshots and maps buckets to symbols (`sh-elf-nm -n --defined-only`);
+`scripts/pc-sample-groups.json` groups them by subsystem. Flycast delivers
+interrupts between translated blocks, so attribution is block-granular and
+can shift to the following block; treat groups as more reliable than single
+small functions. Flycast also has no cache or memory timing model.
+
+Run 39 is the run 38 configuration rebuilt from the current tree with the
+sampler on (this session packages discs with DreamSDK's `mkisofs` and
+`cdi4dc`, because the Docker `mkdcdisc` container was not running). Ranch
+sequences 260-440: **14.5769 presentations/s** over 94.259 emulated seconds,
+minimum 11.2676, guest vblanks 31.1058/s, 6.2629% skips, no interval at 19.
+92,950 samples:
+
+| Group | Share |
+| --- | --- |
+| PS1 compiled code (Lightrec buffer) | 22.86% |
+| PVR primitive setup and submit | 18.63% |
+| Geometry (GTE) | 16.07% |
+| Sound (SPU mix and AICA feed) | 14.08% |
+| GPU command decode | 9.61% |
+| PS1 memory and register access helpers | 8.67% |
+| PS1 dispatch and coprocessor glue | 4.18% |
+| PVR texture cache and palettes | 3.39% |
+| Serial perf log | 1.09% |
+
+Largest single functions: `gteRTPT` 8.51%, `do_samples` 5.99%,
+`process_gpu_commands` 5.27%, `do_samples_nointerp` 4.09%, `draw_prim` 3.71%,
+`lightrec_rw` 3.47%, `process_poly_inner` 3.34%. Unexpectedly,
+`bloom_settings_hybrid`, `bloom_settings_clipping` and
+`bloom_settings_bilinear` (24-byte getters in another translation unit,
+called for every primitive through `PVR_OPT_*`) held 3.4% between them.
+
+Run 40 reads those three options once per frame (`pvr_refresh_options()` in
+`hw_render_start` and renderer init); nothing else changed. Settings only
+change from the menu. Two consecutive ranch windows from one boot:
+
+| Window | Presentations/s | Minimum | Guest vblanks/s | Intervals at 19+ |
+| --- | --- | --- | --- | --- |
+| 242-420 (92.718 s) | **16.7281** | 12.8968 | 35.6781 | 3 of 90 |
+| 422-600 (92.463 s) | **17.0771** | 14.7638 | 36.4254 | 4 of 90 |
+
+PVR primitive setup fell to 13.85% and 15.06% of samples; the getters no
+longer appear. The gain (about 15% over run 39, and above every earlier ranch
+sample, 13.3-14.1) is larger than the getters' sampled share. The likely
+reason is that an opaque call inside the per-primitive paths also forced
+register saves and blocked optimization around it, but that is an inference,
+not a measurement. Camera phases still differ between boots, each build was
+measured from a single boot, and physical hardware is unmeasured. The ranch,
+menu, date, money and monster were visually intact before and after both
+windows. The 19 FPS target is closer but still unmet: 7 of 180 intervals
+reached it.
+
+Host regressions: 40 of 46 pass on this Windows host with leak detection
+disabled (unsupported here). The six others fail for host reasons unrelated
+to the renderer (`alarm` is unavailable; five benchmark-module imports). The
+suite was not run in the Linux container this session.
+
+Remaining targets suggested by the run 40 profile, largest first: Lightrec
+code (25%), GTE (17%, `gteRTPT` alone 9.5%), sound (14-15%; the interpolating
+`do_samples` path is 7%), PVR primitive setup (14-15%), GPU command decode
+(9%, `process_gpu_commands` 5%), and memory/register helpers (8.5%). The
+once-per-second serial perf log costs about 1.1%.

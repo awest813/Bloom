@@ -1,0 +1,12 @@
+{
+  "ps1 compiled code": ["[lightrec code buffer]"],
+  "geometry (GTE)": ["_gte"],
+  "ps1 memory and register access": ["_lightrec_rw", "_hw_read_", "_hw_write_", "_psxHw", "_psxMem", "_psxRcnt", "_lightrec_default_", "_lightrec_invalidate", "_psxDma", "_irq_test", "_gen_interupt", "_schedule_timeslice", "_psxBranchTest"],
+  "ps1 dispatch and coprocessor glue": ["_lightrec_plugin", "_lightrec_cp_cb", "_lightrec_mfc2", "_lightrec_mtc", "_lightrec_ctc", "_cop2_op", "_lightrec_execute", "_lightrec_", "__jit_", "_jit_", "_get_next_block"],
+  "sound (SPU mix and AICA feed)": ["_do_samples", "_decode_block", "_do_decode_bufs", "L_2l_loop", "L_cleanup_loop", "L_store_byte_loop", ".pcm16_load", "_snd_", "_SPU", "_aica", "_do_channel", "_mix_", "_schedule_next_irq", "_out_", "_StartSound", "_spu"],
+  "gpu command decode": ["_process_gpu_commands", "_do_cmd_list", "_do_cmd_buffer", "_GPUdmaChain", "_GPU", "_do_cmd_list_skip", "_renderer_", "_decide_frameskip", "_start_vram_transfer", "_do_vram"],
+  "pvr primitive setup and submit": ["_draw_prim", "_process_poly", "_poly_", "_polybuf_", "_bloom_settings_", "_uv_mirror_offset", "_sw_hardware_only", "_cmd_clear_image", "_render_mod_cube", "_draw_line", "_draw_", "_pvr", "_sq_", "_copy32", "_get_block_mask", "_hybrid", "_clip_"],
+  "pvr texture cache and palettes": ["_load_palette", "_find_texture_codebook", "_load_block", "_texture", "_tex_", "_block_", "_invalidate_", "_get_or_alloc", "_pvr_txr"],
+  "software raster fallback": ["_sw_"],
+  "serial perf log": ["_scif_", "_printf", "__vfprintf", "__sfvwrite", "_fs_write", "_vfprintf", "__svfprintf"]
+}

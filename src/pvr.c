@@ -28,14 +28,29 @@
 #include "pvr_trace.h"
 #endif
 
+/* The settings getters live in another translation unit and are consulted
+ * for every primitive. A PC-sampling profile of Monster Rancher 2's ranch
+ * charged them about 3.4% of all SH-4 time, so read them once per frame.
+ * Settings only change from the menu, never while a frame is being built. */
+static struct {
+	uint8_t hybrid, clip, bilinear;
+} pvr_opt;
+
+static void pvr_refresh_options(void)
+{
+	pvr_opt.hybrid = !!bloom_settings_hybrid();
+	pvr_opt.clip = !!bloom_settings_clipping();
+	pvr_opt.bilinear = !!bloom_settings_bilinear();
+}
+
 #ifndef PVR_OPT_HYBRID
-#define PVR_OPT_HYBRID() bloom_settings_hybrid()
+#define PVR_OPT_HYBRID() pvr_opt.hybrid
 #endif
 #ifndef PVR_OPT_CLIP
-#define PVR_OPT_CLIP() bloom_settings_clipping()
+#define PVR_OPT_CLIP() pvr_opt.clip
 #endif
 #ifndef PVR_OPT_BILINEAR
-#define PVR_OPT_BILINEAR() bloom_settings_bilinear()
+#define PVR_OPT_BILINEAR() pvr_opt.bilinear
 #endif
 
 #if ENABLE_THREADED_RENDERER
@@ -478,6 +493,7 @@ void pvr_renderer_init(void)
 		pvr_set_bg_color(1.0f, 0.0f, 1.0f);
 
 	memset(&pvr, 0, sizeof(pvr));
+	pvr_refresh_options();
 #if WITH_PERF_LOG
 	memset(&perf, 0, sizeof(perf));
 #endif
@@ -4151,6 +4167,7 @@ static void reset_texture_pages(void)
 
 void hw_render_start(void)
 {
+	pvr_refresh_options();
 	pvr.new_frame = 1;
 	pvr.tr_open = 0;
 	pvr.has_bg = 0;

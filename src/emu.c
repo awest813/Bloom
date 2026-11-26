@@ -29,6 +29,7 @@
 
 #include "bloom-config.h"
 #include "core_profile.h"
+#include "pc_sampler.h"
 #include "emu.h"
 #include "menu_util.h"
 #include "pvr.h"
@@ -348,10 +349,16 @@ int main(int argc, char **argv)
 #if WITH_CORE_PROFILE
 		bloom_profile_reset();
 #endif
+#if WITH_PC_SAMPLER
+		bloom_pc_sampler_start();
+#endif
 
 		while (!psxRegs.stop)
 			psxCpu->Execute(&psxRegs);
 
+#if WITH_PC_SAMPLER
+		bloom_pc_sampler_stop();
+#endif
 #if WITH_CORE_PROFILE
 		bloom_profile_stop();
 #endif
