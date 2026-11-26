@@ -17,7 +17,9 @@
 #include <stdio.h>
 #include <stdint.h>
 
+#include "bloom-config.h"
 #include "emu.h"
+#include "guest_bench.h"
 #include "input_util.h"
 #include "settings.h"
 
@@ -258,6 +260,11 @@ long PAD1_readPort(PadDataS *pad) {
 					      DKEY_SQUARE, &combo_mask);
 	if (state->buttons & CONT_Y)
 		buttons |= BIT(DKEY_TRIANGLE);
+
+#if WITH_GUEST_BENCH
+	if (idx == 0)
+		buttons = bloom_guest_bench_pad(buttons);
+#endif
 
 	pad->buttonStatus = ~buttons;
 

@@ -24,6 +24,7 @@
 #include "bloom-config.h"
 #include "core_profile.h"
 #include "frame_stats.h"
+#include "guest_bench.h"
 #include "emu.h"
 #include "pvr.h"
 
@@ -279,6 +280,9 @@ static void dc_vout_report_stats(void)
 	new_timer = timer_ms_gettime64();
 
 	frames++;
+#if WITH_GUEST_BENCH
+	bloom_guest_bench_present();
+#endif
 
 	if (!stats_started) {
 		stats_started = true;
