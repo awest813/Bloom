@@ -858,7 +858,24 @@ through checkpoint 45 and took 82.046 s against 82.065 s for checkpoints
 boot-to-boot spread came from input landing on different guest frames.
 Presentations are a fixed 141 per 300 guest frames here, so elapsed seconds
 over a fixed span is the metric; differences of a fraction of a percent are
-now measurable. The baseline, option-cache and palette variants have not yet
-been compared on this benchmark (the builds were started and stopped). A
+now measurable. A
 checksum mismatch between variants would mean a change altered guest-visible
 behaviour, which is itself worth knowing. Flycast only; no hardware timing.
+
+Runs 50 and 51 rebuild the same tree with `src/pvr.c` from before the option
+cache (`b2f8c1b`) and with the option cache only (`1116080`); run 48 is the
+current code. Same script, sampler on in all three, all 61 checksums equal
+across the three runs, checkpoints 36-60 at the ranch:
+
+| Run | `src/pvr.c` | Seconds for 7200 guest frames | Presentations/s | vs run 50 |
+| --- | --- | --- | --- | --- |
+| 50 | before option cache | 232.598 | 14.5100 | - |
+| 51 | per-frame option cache | 221.898 | 15.2097 | -4.60% time |
+| 48 | + block-granular CLUTs, hoisted hardware-only test | 218.014 | 15.4807 | -6.27% time |
+
+So the option cache is a real gain of about 4.8% in ranch speed (not the 15%
+first reported from run 40), and the palette and hardware-only changes add
+about 1.8% more, in line with their sampled shares. Boot through loading
+(checkpoints 0-35) improved by 1.0% and 1.8%. One boot per variant, which is
+sufficient here because repeat boots are identical. The ranch averages 15.48
+presentations/s on this span against the 19 target. Flycast only.
