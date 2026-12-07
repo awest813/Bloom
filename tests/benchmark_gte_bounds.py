@@ -7,7 +7,7 @@ NAMES = ('RTPS NCLIP OP DPCS INTPL MVMVA NCDS CDP NCDT NCCS CC NCS NCT '
          'SQR DCPL DPCT AVSZ3 AVSZ4 RTPT GPF GPL NCCT').split()
 
 
-def source(production=False):
+def source(production=False, legacy_rtp=False):
     original = (ROOT / 'deps/pcsx_rearmed/libpcsxcore/gte.c').read_text()
     macros = original[original.index('#define VX('):original.index('#ifndef FLAGLESS')]
     # Retain the pre-optimization bounds logic as an independent reference.
@@ -27,10 +27,24 @@ def source(production=False):
     limits = original[original.index('#define BOUNDS(n_value'):original.index('#ifndef __arm__')]
     divider = (ROOT / 'deps/pcsx_rearmed/libpcsxcore/gte_divider.c').read_text()
     divider = divider[divider.index('static const u8 table'):]
-    functions = '\n'.join(extract_function(original, 'gte' + name) for name in NAMES)
-    reference = functions
+    # RTPS and RTPT are restructured in production. Their reference is the
+    # retained 64-bit original, not a second copy of the production text.
+    legacy = (ROOT / 'tests/gte_rtp_reference.c').read_text()
+    current = {name: extract_function(original, 'gte' + name) for name in NAMES}
+    retained = dict(current)
+    for name in ('RTPS', 'RTPT'):
+        retained[name] = extract_function(legacy, 'gte' + name)
+    reference = '\n'.join(retained[name] for name in NAMES)
     for name in NAMES:
         reference = reference.replace('void gte' + name + '(', 'void reference_' + name + '(')
+    if legacy_rtp:
+        functions = '\n'.join(retained[name] for name in NAMES)
+    else:
+        helpers = ('gte_rot_dots', 'gte_sr_saturating', 'gte_mac_add',
+                   'gte_rtp_screen', 'gte_rtp_vertex')
+        functions = '#define GTE_RAISE(flags) (gteFLAG |= (flags))\n' + '\n'.join(
+            [extract_function(original, helper) for helper in helpers] +
+            [current[name] for name in NAMES])
     return r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -68,6 +82,28 @@ static u32 random32(void) {
     random_state ^= random_state << 13; random_state ^= random_state >> 17;
     random_state ^= random_state << 5; return random_state;
 }
+static u32 boundary16(void) {
+    static const u16 edge[] = {0, 1, 2, 0x7ff, 0x800, 0xfff, 0x1000, 0x7ffe,
+        0x7fff, 0x8000, 0x8001, 0xf000, 0xfffe, 0xffff};
+    u32 r = random32();
+    switch (r & 3) {
+    case 0: return edge[(r >> 2) % 14];
+    case 1: return (u16)((int)((r >> 2) % 8193) - 4096);
+    default: return (u16)(r >> 2);
+    }
+}
+static u32 boundary32(void) {
+    static const u32 edge[] = {0, 1, 0xffffffff, 0x7fffffff, 0x80000000,
+        0x7ffff000, 0x80000fff, 0x00010000, 0xffff0000, 0x03ff0000, 0xfc000000};
+    u32 r = random32();
+    switch (r & 7) {
+    case 0: return edge[(r >> 3) % 11];
+    case 1: return edge[(r >> 3) % 11] + (r >> 12) % 0x200000 - 0x100000;
+    case 2: return random32();
+    case 3: return (u32)((int)((r >> 3) % 0x200001) - 0x100000);
+    default: return boundary16() << 16 | boundary16();
+    }
+}
 static psxCP2Regs inputs[128];
 static u32 codes[128];
 static void init_inputs(void) {
@@ -103,6 +139,33 @@ static void check(void) {
         }
     }
     puts("GTE: 90112 full-register comparisons passed");
+    /* Uniform random registers almost never overflow an accumulator or leave
+     * a limiter's range. Mix boundary values into every field so the rare
+     * paths of the restructured RTPS and RTPT are compared as well. */
+    for (unsigned i = 0; i < 400000; i++) {
+        psxCP2Regs a, b;
+        for (unsigned r = 0; r < 32; r++) {
+            a.CP2D.r[r] = boundary32();
+            a.CP2C.r[r] = boundary32();
+        }
+        if (i & 1) {
+            /* A plausible scene: in front of the camera and on screen. */
+            a.CP2C.r[5] = (u32)((int)(random32() % 2001) - 1000);
+            a.CP2C.r[6] = (u32)((int)(random32() % 2001) - 1000);
+            a.CP2C.r[7] = 500 + random32() % 30000;
+            a.CP2C.r[24] = 160 << 16; a.CP2C.r[25] = 120 << 16;
+            a.CP2C.r[26] = random32() % 1024;
+        }
+        b = a;
+        psxRegs.code = random32();
+        if (i & 2) { reference_RTPS(&a); gteRTPS(&b); }
+        else { reference_RTPT(&a); gteRTPT(&b); }
+        if (memcmp(&a, &b, sizeof(a))) {
+            fprintf(stderr, "RTP boundary mismatch case=%u\n", i);
+            abort();
+        }
+    }
+    puts("GTE: 400000 RTPS/RTPT boundary comparisons passed");
 }
 #if defined(__sh__) && !defined(CHECK_ONLY)
 static volatile u32 checksum;

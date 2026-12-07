@@ -6,7 +6,7 @@ from test_regressions import extract_function
 
 
 def source():
-    text = bounds_source(production=True).replace('}static inline', '}\nstatic inline')
+    text = bounds_source(production=True, legacy_rtp=True).replace('}static inline', '}\nstatic inline')
     reference = extract_function(text, 'reference_bounds')
     current = extract_function(text, 'candidate_bounds')
     text = text.replace(reference, current.replace('candidate_bounds', 'reference_bounds'))

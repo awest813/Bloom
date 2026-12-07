@@ -416,8 +416,149 @@ static u32 DIVIDE_(s16 n, u16 d) {
 }
 #endif
 
+#ifndef FLAGLESS
+#define GTE_RAISE(flags) (gteFLAG |= (flags))
+#else
+#define GTE_RAISE(flags) ((void)0)
+#endif
+
+/* RTPS and RTPT spend their time rotating and projecting vertices that set no
+ * FLAG bit. The helpers below give the same registers and flags as the 64-bit
+ * expressions they replace, with every limiter reduced to one range check on
+ * that path. tests/gte_rtp_reference.c keeps the original for comparison. */
+
+/* dots[i] = floor((matrix row i . vector) / 4096). A row sum needs 33 bits. */
+static inline void gte_rot_dots(const s16 *matrix, const s16 *vector,
+				s32 dots[3], int saturating)
+{
+#if defined(__sh__) && !defined(GTE_NO_MACW)
+	/* MAC.W accumulates 16x16 products into the 64-bit MACH:MACL when SR.S
+	 * is clear and walks both pointers, so a row costs three instructions.
+	 * With SR.S set it saturates instead; use the portable sum then. */
+	if (__builtin_expect(!saturating, 1)) {
+		const s16 *m = matrix, *v = vector;
+		u32 l1, h1, l2, h2, l3, h3;
+
+		__asm__ (
+			"clrmac\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"sts macl,%[l1]\n\t"
+			"sts mach,%[h1]\n\t"
+			"clrmac\n\t"
+			"add #-6,%[v]\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"sts macl,%[l2]\n\t"
+			"sts mach,%[h2]\n\t"
+			"clrmac\n\t"
+			"add #-6,%[v]\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"mac.w @%[m]+,@%[v]+\n\t"
+			"sts macl,%[l3]\n\t"
+			"sts mach,%[h3]"
+			: [l1] "=&r" (l1), [h1] "=&r" (h1), [l2] "=&r" (l2),
+			  [h2] "=&r" (h2), [l3] "=&r" (l3), [h3] "=&r" (h3),
+			  [m] "+&r" (m), [v] "+&r" (v)
+			: "m" (*(const s16 (*)[9])matrix),
+			  "m" (*(const s16 (*)[3])vector)
+			: "mach", "macl");
+		dots[0] = (s32)((h1 << 20) | (l1 >> 12));
+		dots[1] = (s32)((h2 << 20) | (l2 >> 12));
+		dots[2] = (s32)((h3 << 20) | (l3 >> 12));
+		return;
+	}
+#endif
+	(void)saturating;
+	dots[0] = (s32)(((s64)matrix[0] * vector[0] + (s64)matrix[1] * vector[1] +
+			 (s64)matrix[2] * vector[2]) >> 12);
+	dots[1] = (s32)(((s64)matrix[3] * vector[0] + (s64)matrix[4] * vector[1] +
+			 (s64)matrix[5] * vector[2]) >> 12);
+	dots[2] = (s32)(((s64)matrix[6] * vector[0] + (s64)matrix[7] * vector[1] +
+			 (s64)matrix[8] * vector[2]) >> 12);
+}
+
+static inline int gte_sr_saturating(void)
+{
+#if defined(__sh__) && !defined(GTE_NO_MACW)
+	u32 sr;
+
+	__asm__ ("stc sr,%0" : "=r" (sr));
+	return sr & 2;
+#else
+	return 0;
+#endif
+}
+
+/* ((translation << 12) + sum) >> 12 equals translation + (sum >> 12) because
+ * the translation term is a multiple of 4096, so the accumulator overflows
+ * exactly when this 32-bit addition does, in the direction of translation. */
+static inline s32 gte_mac_add(psxCP2Regs *regs, s32 translation, s32 dot,
+			      u32 maxflag, u32 minflag)
+{
+	s32 mac;
+
+	if (__builtin_expect(__builtin_add_overflow(translation, dot, &mac), 0))
+		GTE_RAISE(translation < 0 ? minflag : maxflag);
+	return mac;
+}
+
+/* limG(F(offset + ir * quotient) >> 16). A result inside limG's range also
+ * fits the accumulator, so one check covers both. */
+static inline s32 gte_rtp_screen(psxCP2Regs *regs, s32 offset, s32 ir,
+				 s32 quotient, u32 limflag)
+{
+	s64 sum = (s64)offset + (s64)ir * quotient;
+	s32 screen = (s32)(sum >> 16);
+
+	if (__builtin_expect((u32)(screen + 0x400) >= 0x800, 0)) {
+		if (sum != (s32)sum)
+			GTE_RAISE(sum < 0 ? (1u << 31) | (1u << 15)
+					  : (1u << 31) | (1u << 16));
+		GTE_RAISE(limflag);
+		screen = screen < 0 ? -0x400 : 0x3ff;
+	}
+	return screen;
+}
+
+/* Rotate, translate and project one vertex. Returns the divider quotient. */
+static inline s32 gte_rtp_vertex(psxCP2Regs *regs, const s16 *vector,
+				 int saturating, s32 mac[3], s32 ir[3],
+				 u32 *sz, s32 *sx, s32 *sy)
+{
+	s32 dots[3], quotient;
+
+	gte_rot_dots(&gteR11, vector, dots, saturating);
+	mac[0] = gte_mac_add(regs, gteTRX, dots[0], (1u << 30), (1u << 31) | (1u << 27));
+	mac[1] = gte_mac_add(regs, gteTRY, dots[1], (1u << 29), (1u << 31) | (1u << 26));
+	mac[2] = gte_mac_add(regs, gteTRZ, dots[2], (1u << 28), (1u << 31) | (1u << 25));
+
+	ir[0] = mac[0];
+	if (__builtin_expect(mac[0] != (s16)mac[0], 0))
+		ir[0] = limB1(mac[0], 0);
+	ir[1] = mac[1];
+	if (__builtin_expect(mac[1] != (s16)mac[1], 0))
+		ir[1] = limB2(mac[1], 0);
+	if (__builtin_expect((u32)mac[2] <= 0x7fff, 1)) {
+		ir[2] = mac[2];
+		*sz = mac[2];
+	} else {
+		ir[2] = limB3(mac[2], 0);
+		*sz = limD(mac[2]);
+	}
+
+	quotient = limE(DIVIDE(gteH, *sz));
+	*sx = gte_rtp_screen(regs, gteOFX, ir[0], quotient, (1u << 31) | (1u << 14));
+	*sy = gte_rtp_screen(regs, gteOFY, ir[1], quotient, (1u << 31) | (1u << 13));
+	return quotient;
+}
+
 void gteRTPS(psxCP2Regs *regs) {
-	int quotient;
+	s32 quotient, mac[3], ir[3], sx, sy;
+	u32 sz;
 	s64 tmp;
 
 #ifdef GTE_LOG
@@ -425,21 +566,22 @@ void gteRTPS(psxCP2Regs *regs) {
 #endif
 	gteFLAG = 0;
 
-	gteMAC1 = A1((((s64)gteTRX << 12) + (gteR11 * gteVX0) + (gteR12 * gteVY0) + (gteR13 * gteVZ0)) >> 12);
-	gteMAC2 = A2((((s64)gteTRY << 12) + (gteR21 * gteVX0) + (gteR22 * gteVY0) + (gteR23 * gteVZ0)) >> 12);
-	gteMAC3 = A3((((s64)gteTRZ << 12) + (gteR31 * gteVX0) + (gteR32 * gteVY0) + (gteR33 * gteVZ0)) >> 12);
-	gteIR1 = limB1(gteMAC1, 0);
-	gteIR2 = limB2(gteMAC2, 0);
-	gteIR3 = limB3(gteMAC3, 0);
+	quotient = gte_rtp_vertex(regs, &gteVX0, gte_sr_saturating(),
+				  mac, ir, &sz, &sx, &sy);
+	gteMAC1 = mac[0];
+	gteMAC2 = mac[1];
+	gteMAC3 = mac[2];
+	gteIR1 = ir[0];
+	gteIR2 = ir[1];
+	gteIR3 = ir[2];
 	gteSZ0 = gteSZ1;
 	gteSZ1 = gteSZ2;
 	gteSZ2 = gteSZ3;
-	gteSZ3 = limD(gteMAC3);
-	quotient = limE(DIVIDE(gteH, gteSZ3));
+	gteSZ3 = sz;
 	gteSXY0 = gteSXY1;
 	gteSXY1 = gteSXY2;
-	gteSX2 = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient)) >> 16);
-	gteSY2 = limG2(F((s64)gteOFY + ((s64)gteIR2 * quotient)) >> 16);
+	gteSX2 = sx;
+	gteSY2 = sy;
 
 	tmp = (s64)gteDQB + ((s64)gteDQA * quotient);
 	gteMAC0 = F(tmp);
@@ -447,9 +589,10 @@ void gteRTPS(psxCP2Regs *regs) {
 }
 
 void gteRTPT(psxCP2Regs *regs) {
-	int quotient;
+	s32 quotient = 0, mac[3], ir[3], sx, sy;
+	int saturating = gte_sr_saturating();
+	u32 sz;
 	int v;
-	s32 vx, vy, vz;
 	s64 tmp;
 
 #ifdef GTE_LOG
@@ -459,20 +602,18 @@ void gteRTPT(psxCP2Regs *regs) {
 
 	gteSZ0 = gteSZ3;
 	for (v = 0; v < 3; v++) {
-		vx = VX(v);
-		vy = VY(v);
-		vz = VZ(v);
-		gteMAC1 = A1((((s64)gteTRX << 12) + (gteR11 * vx) + (gteR12 * vy) + (gteR13 * vz)) >> 12);
-		gteMAC2 = A2((((s64)gteTRY << 12) + (gteR21 * vx) + (gteR22 * vy) + (gteR23 * vz)) >> 12);
-		gteMAC3 = A3((((s64)gteTRZ << 12) + (gteR31 * vx) + (gteR32 * vy) + (gteR33 * vz)) >> 12);
-		gteIR1 = limB1(gteMAC1, 0);
-		gteIR2 = limB2(gteMAC2, 0);
-		gteIR3 = limB3(gteMAC3, 0);
-		fSZ(v) = limD(gteMAC3);
-		quotient = limE(DIVIDE(gteH, fSZ(v)));
-		fSX(v) = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient)) >> 16);
-		fSY(v) = limG2(F((s64)gteOFY + ((s64)gteIR2 * quotient)) >> 16);
+		quotient = gte_rtp_vertex(regs, &regs->CP2D.p[v << 1].sw.l,
+					  saturating, mac, ir, &sz, &sx, &sy);
+		fSZ(v) = sz;
+		fSX(v) = sx;
+		fSY(v) = sy;
 	}
+	gteMAC1 = mac[0];
+	gteMAC2 = mac[1];
+	gteMAC3 = mac[2];
+	gteIR1 = ir[0];
+	gteIR2 = ir[1];
+	gteIR3 = ir[2];
 
 	tmp = (s64)gteDQB + ((s64)gteDQA * quotient);
 	gteMAC0 = F(tmp);
